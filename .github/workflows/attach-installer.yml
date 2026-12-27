@@ -1,0 +1,21 @@
+name: Attach verified v0.1.0 installer
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/attach-installer.yml]
+permissions:
+  contents: write
+jobs:
+  attach:
+    if: github.repository == 'mdaffa48/nextshot'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Verify the published Windows installer
+        run: |
+          curl -fsSL --retry 3 -o nextshot-setup.exe https://raw.githubusercontent.com/mdaffa48/nextshot/1728e6038958196a548bb4723903ea66704462f4/v0.1.0/nextshot-setup.exe
+          echo 'f1e81993ba55527f6d27c01724d242e0fb1af163326570bd9713ca801bc37cb6  nextshot-setup.exe' | sha256sum -c -
+      - name: Attach the installer to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload v0.1.0 nextshot-setup.exe --repo mdaffa48/nextshot
