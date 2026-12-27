@@ -359,6 +359,8 @@ pub unsafe fn run() {
             if !overlay.is_null() {
                 DestroyWindow(overlay);
                 overlay = null_mut();
+                // Finish queued GDI cleanup before blocking on the next hotkey.
+                GdiFlush();
             }
         } else if editor.is_some() {
             InvalidateRect(overlay, null(), 0);

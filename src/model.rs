@@ -204,8 +204,10 @@ impl Mark {
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum Change {
-    Insert(usize, Mark),
-    Item(usize, Option<Mark>),
+    Insert(usize, Box<Mark>),
+    Remove(usize),
+    Replace(usize, Box<Mark>),
+    MoveOne(usize, P),
     MoveAll(P),
     Crop(Area),
 }
@@ -237,18 +239,34 @@ impl Document {
         self.future.clear()
     }
     pub fn add(&mut self, m: Mark) {
-        self.record(Change::Item(self.marks.len(), None));
+        self.record(Change::Remove(self.marks.len()));
         self.marks.push(m)
     }
     pub fn replace(&mut self, i: usize, m: Mark) {
         if self.marks[i] != m {
             let old = std::mem::replace(&mut self.marks[i], m);
-            self.record(Change::Item(i, Some(old)))
+            self.record(Change::Replace(i, Box::new(old)))
         }
+    }
+    // Moving a mark never changes its geometry. Store one inverse offset,
+    // even for strokes with thousands of points or long multiline labels.
+    pub fn finish_move(&mut self, i: usize, origin: P, cancel: bool) {
+        let delta = origin - self.marks[i].a;
+        if cancel {
+            self.marks[i].shift(delta);
+        } else if delta != P(0, 0) {
+            self.record(Change::MoveOne(i, delta));
+        }
+    }
+    pub fn nudge(&mut self, i: usize, d: P) {
+        let m = &mut self.marks[i];
+        let origin = m.a;
+        m.shift(m.bounds().constrain(d, self.crop));
+        self.finish_move(i, origin, false);
     }
     pub fn delete(&mut self, i: usize) {
         let old = self.marks.remove(i);
-        self.record(Change::Insert(i, old))
+        self.record(Change::Insert(i, Box::new(old)))
     }
     pub fn history(&mut self, redo: bool) {
         let Some(c) = (if redo {
@@ -259,13 +277,18 @@ impl Document {
             return;
         };
         let inverse = match c {
-            Change::Item(i, None) => Change::Insert(i, self.marks.remove(i)),
+            Change::Remove(i) => Change::Insert(i, Box::new(self.marks.remove(i))),
             Change::Insert(i, m) => {
-                self.marks.insert(i, m);
-                Change::Item(i, None)
+                self.marks.insert(i, *m);
+                Change::Remove(i)
             }
-            Change::Item(i, Some(m)) => {
-                Change::Item(i, Some(std::mem::replace(&mut self.marks[i], m)))
+            Change::Replace(i, mut original) => {
+                std::mem::swap(&mut self.marks[i], &mut *original);
+                Change::Replace(i, original)
+            }
+            Change::MoveOne(i, d) => {
+                self.marks[i].shift(d);
+                Change::MoveOne(i, P(0, 0) - d)
             }
             Change::MoveAll(d) => {
                 self.shift(d);
@@ -297,6 +320,38 @@ mod tests {
         assert!(across.intersects(top) && across.intersects(bottom));
         assert!(!top.intersects(Area::xy(1920, 16, 4, 4)));
         assert!(Area::xy(0, 1024, 1920, 56).intersects(Area::xy(100, 1079, 4, 1)));
+    }
+    #[test]
+    fn undo_moves_reuses_stroke_storage() {
+        let mut doc = Document {
+            crop: Area::xy(0, 0, 2048, 1024),
+            ..Document::default()
+        };
+        let mut stroke = mark(Pen);
+        for j in 0..5000 {
+            stroke.extend(P(10 + j % 900, 20 + j % 500));
+        }
+        let points = stroke.path.as_ptr();
+        let original = stroke.clone();
+        doc.add(stroke);
+        for _ in 0..100 {
+            doc.nudge(0, P(1, 0))
+        }
+        assert!(doc.past[1..]
+            .iter()
+            .all(|c| matches!(c, Change::MoveOne(0, P(-1, 0)))));
+        for _ in 0..100 {
+            doc.history(false)
+        }
+        assert_eq!(doc.marks[0], original);
+        assert_eq!(doc.marks[0].path.as_ptr(), points);
+        doc.history(true);
+        let origin = doc.marks[0].a;
+        doc.marks[0].shift(P(10, 8));
+        doc.finish_move(0, origin, true);
+        assert_eq!(doc.marks[0].a, original.a + P(1, 0));
+        doc.history(false);
+        assert_eq!(doc.marks[0], original);
     }
     #[test]
     fn targeting() {

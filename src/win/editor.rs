@@ -7,7 +7,7 @@ const CENTER: u32 = DT_SINGLELINE | DT_CENTER | DT_VCENTER;
 enum Drag {
     Crop(Area, Option<usize>),
     All(Area),
-    One(usize, Mark),
+    One(usize, P, Area),
     Draw(Mark),
 }
 struct Input {
@@ -534,14 +534,14 @@ impl Editor {
         } else if self.tool == Move {
             self.selected = self.pick(p);
             if let Some(i) = self.selected {
-                let m = self.doc.marks[i].clone();
+                let m = &self.doc.marks[i];
                 self.color = m.color;
                 if m.tool == Text {
                     self.fontsize = m.size
                 } else {
                     self.stroke = m.size
                 }
-                Drag::One(i, m)
+                Drag::One(i, m.a, m.bounds())
             } else {
                 Drag::All(r)
             }
@@ -572,9 +572,9 @@ impl Editor {
             Some(Drag::All(old)) => self
                 .doc
                 .shift(old.0 + old.constrain(d, self.screen) - crop.0),
-            Some(Drag::One(i, old)) => {
+            Some(Drag::One(i, origin, bounds)) => {
                 let m = &mut self.doc.marks[*i];
-                m.shift(old.a + old.bounds().constrain(d, crop) - m.a)
+                m.shift(*origin + bounds.constrain(d, crop) - m.a)
             }
             None => {
                 let cursor = if !self.ready() {
@@ -624,13 +624,7 @@ impl Editor {
                     self.doc.record(Change::MoveAll(old.0 - r.0))
                 }
             }
-            Drag::One(i, m) => {
-                if cancel {
-                    self.doc.marks[i] = m
-                } else if m.a != self.doc.marks[i].a {
-                    self.doc.record(Change::Item(i, Some(m)))
-                }
-            }
+            Drag::One(i, origin, _) => self.doc.finish_move(i, origin, cancel),
         }
     }
     pub unsafe fn event(&mut self, msg: &MSG) -> Option<Action> {
@@ -702,9 +696,7 @@ impl Editor {
                                     VK_UP => P(0, -n),
                                     _ => P(0, n),
                                 };
-                                let mut m = self.doc.marks[i].clone();
-                                m.shift(m.bounds().constrain(d, self.doc.crop));
-                                self.doc.replace(i, m)
+                                self.doc.nudge(i, d);
                             }
                         }
                         86 => self.set_tool(Move),

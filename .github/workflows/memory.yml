@@ -37,7 +37,7 @@ jobs:
       - name: Measure current build
         shell: pwsh
         run: ./scripts/measure-memory.ps1 -Exe target/release/nextshot.exe | ConvertTo-Csv
-      - name: Compare at 1080p if the runner supports it
+      - name: Compare at 1080p and higher supported resolutions
         shell: pwsh
         run: |
           # CDS_FULLSCREEN requests a temporary display mode for this VM only.
@@ -58,14 +58,16 @@ jobs:
               }
           }
           '@
-          $result = [ScreenMode]::Set(1920,1080)
-          if ($result -ne 0) { Write-Host "1080p unavailable ($result)"; return }
           try {
-            Start-Sleep -Seconds 1
-            Write-Host 'v0.1.0'
-            ./scripts/measure-memory.ps1 -Exe baseline/nextshot.exe | ConvertTo-Csv
-            Write-Host 'Current'
-            ./scripts/measure-memory.ps1 -Exe target/release/nextshot.exe | ConvertTo-Csv
+            foreach ($size in @(@(1920,1080),@(2560,1440),@(3840,2160))) {
+              $result = [ScreenMode]::Set($size[0],$size[1])
+              if ($result -ne 0) { Write-Host "$size unavailable ($result)"; continue }
+              Start-Sleep -Seconds 1
+              Write-Host 'v0.1.0'
+              ./scripts/measure-memory.ps1 -Exe baseline/nextshot.exe | ConvertTo-Csv
+              Write-Host 'Current'
+              ./scripts/measure-memory.ps1 -Exe target/release/nextshot.exe | ConvertTo-Csv
+            }
           } finally {
             [void][ScreenMode]::ChangeDisplaySettings($null,0)
           }
