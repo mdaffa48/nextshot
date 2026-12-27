@@ -1,0 +1,28 @@
+name: Windows memory benchmark
+on:
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/memory.yml']
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  memory:
+    runs-on: windows-2025
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Measure v0.1.0
+        shell: pwsh
+        run: |
+          # Select F8 on this disposable runner to avoid a Snipping Tool conflict.
+          New-Item -Path HKCU:\Software\nextshot -Force | Out-Null
+          New-ItemProperty -Path HKCU:\Software\nextshot -Name Hotkey -PropertyType DWord -Value 4 -Force | Out-Null
+          $url = 'https://github.com/mdaffa48/nextshot/releases/download/v0.1.0/nextshot-setup.exe'
+          Invoke-WebRequest $url -OutFile setup.exe
+          if ((Get-FileHash setup.exe).Hash -ne 'f1e81993ba55527f6d27c01724d242e0fb1af163326570bd9713ca801bc37cb6') { throw 'Installer checksum mismatch' }
+          7z x setup.exe nextshot.exe -obaseline -y
+          if ((Get-FileHash baseline/nextshot.exe).Hash -ne 'aedcbf8e630b262adc14cde4feefa47142d8df9d73f30556dce369f56cd6ac6e') { throw 'Executable checksum mismatch' }
+          ./scripts/measure-memory.ps1 -Exe baseline/nextshot.exe | ConvertTo-Csv
