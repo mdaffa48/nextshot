@@ -32,6 +32,12 @@ impl Area {
     pub fn has(self, p: P) -> bool {
         p.0 >= self.0 .0 && p.1 >= self.0 .1 && p.0 < self.1 .0 && p.1 < self.1 .1
     }
+    pub fn intersects(self, other: Self) -> bool {
+        self.0 .0 < other.1 .0
+            && self.1 .0 > other.0 .0
+            && self.0 .1 < other.1 .1
+            && self.1 .1 > other.0 .1
+    }
     pub fn inset(self, n: i32) -> Self {
         Self(self.0 + P(n, n), self.1 - P(n, n))
     }
@@ -281,6 +287,16 @@ mod tests {
         let mut m = Mark::new(t, P(10, 10), 0, 4);
         m.extend(P(100, 100));
         m
+    }
+    #[test]
+    fn clipping_at_strip_edges() {
+        let top = Area::xy(0, 0, 1920, 128);
+        let bottom = Area::xy(0, 128, 1920, 128);
+        assert!(!top.intersects(bottom));
+        let across = Area::xy(40, 127, 20, 2);
+        assert!(across.intersects(top) && across.intersects(bottom));
+        assert!(!top.intersects(Area::xy(1920, 16, 4, 4)));
+        assert!(Area::xy(0, 1024, 1920, 56).intersects(Area::xy(100, 1079, 4, 1)));
     }
     #[test]
     fn targeting() {

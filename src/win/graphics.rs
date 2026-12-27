@@ -1,13 +1,20 @@
 use super::*;
-use windows_sys::Win32::Graphics::GdiPlus::{
-    GdipCreateBitmapFromHBITMAP, GdipDisposeImage, GdipSaveImageToFile, GdiplusShutdown,
-    GdiplusStartup, GdiplusStartupInput,
+use windows_sys::{
+    core::GUID,
+    Win32::Graphics::GdiPlus::{
+        self, EncoderParameters, GdiplusStartupInput, GdiplusStartupOutput, GpBitmap, GpImage,
+        Status,
+    },
 };
 
 pub const WHITE: u32 = 0xffffff;
 pub const DARK: u32 = 0x2b2320;
 pub const ACTIVE: u32 = 0xe56e24;
 pub const MINT: u32 = 0xc4e800;
+
+// The original desktop must survive until export. Compositing only requires a
+// strip of it at a time. At 32 bpp the scratch bitmap costs 512 bytes per column.
+pub const STRIP_HEIGHT: i32 = 128;
 
 pub struct Surface {
     pub dc: HDC,
@@ -55,7 +62,7 @@ impl Surface {
             {
                 return None;
             }
-            let buf = Self::new(screen, area.w(), area.h())?;
+            let buf = Self::new(screen, area.w(), area.h().min(STRIP_HEIGHT))?;
             Some((src, buf))
         })();
         ReleaseDC(null_mut(), screen);
@@ -112,11 +119,13 @@ pub unsafe fn panel(dc: HDC, r: Area, c: u32, radius: i32) {
     SelectObject(dc, p);
     SelectObject(dc, b);
 }
-pub unsafe fn line(dc: HDC, pts: &[P], c: u32, n: i32) {
+pub unsafe fn line(dc: HDC, origin: P, pts: &[P], c: u32, n: i32) {
     let pen = CreatePen(PS_SOLID, n, c);
     let old = SelectObject(dc, pen);
-    MoveToEx(dc, pts[0].0, pts[0].1, null_mut());
-    for p in &pts[1..] {
+    let start = pts[0] + origin;
+    MoveToEx(dc, start.0, start.1, null_mut());
+    for &point in &pts[1..] {
+        let p = origin + point;
         LineTo(dc, p.0, p.1);
     }
     SelectObject(dc, old);
@@ -125,7 +134,7 @@ pub unsafe fn line(dc: HDC, pts: &[P], c: u32, n: i32) {
 pub unsafe fn outline(dc: HDC, r: Area, c: u32, n: i32) {
     let P(x, y) = r.0;
     let P(a, b) = r.1;
-    line(dc, &[r.0, P(a, y), r.1, P(x, b), r.0], c, n);
+    line(dc, P(0, 0), &[r.0, P(a, y), r.1, P(x, b), r.0], c, n);
 }
 pub unsafe fn draw(dc: HDC, m: &Mark) {
     let (a, b, n, c) = (m.a, m.b, m.size, m.color);
@@ -154,7 +163,7 @@ pub unsafe fn draw(dc: HDC, m: &Mark) {
         Tool::Arrow => {
             let head = m.head().map(|P(x, y)| POINT { x, y });
             let center = P((head[1].x + head[2].x) / 2, (head[1].y + head[2].y) / 2);
-            line(dc, &[a, center], c, n);
+            line(dc, P(0, 0), &[a, center], c, n);
             let brush = SelectObject(dc, GetStockObject(DC_BRUSH));
             let pen = SelectObject(dc, GetStockObject(NULL_PEN));
             SetDCBrushColor(dc, c);
@@ -167,7 +176,43 @@ pub unsafe fn draw(dc: HDC, m: &Mark) {
         }
     }
 }
-pub unsafe fn choose_color(hwnd: HWND, color: u32) -> Option<u32> {
+// The tray and clipboard path need neither the common dialogs nor GDI+.
+// Keep the module alive until the dialog closes or the PNG encoder shuts down.
+struct Library(HMODULE);
+impl Library {
+    unsafe fn system(name: *const u16) -> Result<Self, &'static str> {
+        let module = LoadLibraryExW(name, null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if module.is_null() {
+            Err("Windows graphics component unavailable.")
+        } else {
+            Ok(Self(module))
+        }
+    }
+}
+impl Drop for Library {
+    fn drop(&mut self) {
+        unsafe {
+            FreeLibrary(self.0);
+        }
+    }
+}
+
+// Check each dynamically loaded export's signature against windows-sys at
+// compile time, without adding it to the executable's static import table.
+macro_rules! bind {
+    ($lib:ident, $api:ident::$func:ident, ($($arg:ty),*) -> $ret:ty) => {{
+        type Signature = unsafe extern "system" fn($($arg),*) -> $ret;
+        const _: Signature = $api::$func;
+        let proc = GetProcAddress($lib.0, concat!(stringify!($func), "\0").as_ptr())
+            .ok_or("Windows graphics function unavailable.")?;
+        std::mem::transmute::<unsafe extern "system" fn()->isize, Signature>(proc)
+    }};
+}
+
+pub unsafe fn choose_color(hwnd: HWND, color: u32) -> Result<Option<u32>, &'static str> {
+    use windows_sys::Win32::UI::Controls::Dialogs;
+    let dialogs = Library::system(w!("comdlg32.dll"))?;
+    let choose = bind!(dialogs, Dialogs::ChooseColorW, (*mut CHOOSECOLORW) -> BOOL);
     let mut colors = [
         0xffffff, 0x4536ff, 0x329aff, 0x33ddff, MINT, ACTIVE, 0xe25493, 0, 0xff, 0xff00, 0xff0000,
         0, 0, 0, 0, 0,
@@ -180,7 +225,7 @@ pub unsafe fn choose_color(hwnd: HWND, color: u32) -> Option<u32> {
         Flags: CC_RGBINIT | CC_FULLOPEN,
         ..zeroed()
     };
-    (ChooseColorW(&mut opt) != 0).then_some(opt.rgbResult)
+    Ok((choose(&mut opt) != 0).then_some(opt.rgbResult))
 }
 pub unsafe fn export(
     hwnd: HWND,
@@ -191,6 +236,10 @@ pub unsafe fn export(
     let r = doc.crop;
     let mut name = [0u16; 1024];
     if save {
+        use windows_sys::Win32::UI::Controls::Dialogs;
+        let dialogs = Library::system(w!("comdlg32.dll"))?;
+        let choose = bind!(dialogs, Dialogs::GetSaveFileNameW, (*mut OPENFILENAMEW) -> BOOL);
+        let error = bind!(dialogs, Dialogs::CommDlgExtendedError, () -> u32);
         let file = wide("nextshot.png");
         name[..file.len()].copy_from_slice(&file);
         let mut dialog = OPENFILENAMEW {
@@ -203,8 +252,8 @@ pub unsafe fn export(
             Flags: OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
             ..zeroed()
         };
-        if GetSaveFileNameW(&mut dialog) == 0 {
-            return if CommDlgExtendedError() == 0 {
+        if choose(&mut dialog) == 0 {
+            return if error() == 0 {
                 Ok(false)
             } else {
                 Err("Cannot open Save As.")
@@ -222,23 +271,29 @@ pub unsafe fn export(
     }
     out.detach();
     if save {
+        let encoder = Library::system(w!("gdiplus.dll"))?;
+        let start = bind!(encoder, GdiPlus::GdiplusStartup, (*mut usize, *const GdiplusStartupInput, *mut GdiplusStartupOutput) -> Status);
+        let stop = bind!(encoder, GdiPlus::GdiplusShutdown, (usize) -> ());
+        let create = bind!(encoder, GdiPlus::GdipCreateBitmapFromHBITMAP, (HBITMAP, HPALETTE, *mut *mut GpBitmap) -> Status);
+        let write = bind!(encoder, GdiPlus::GdipSaveImageToFile, (*mut GpImage, *const u16, *const GUID, *const EncoderParameters) -> Status);
+        let dispose = bind!(encoder, GdiPlus::GdipDisposeImage, (*mut GpImage) -> Status);
         let mut token = 0;
         let input = GdiplusStartupInput {
             GdiplusVersion: 1,
             SuppressExternalCodecs: 1,
             ..zeroed()
         };
-        if GdiplusStartup(&mut token, &input, null_mut()) != 0 {
+        if start(&mut token, &input, null_mut()) != 0 {
             return Err("Windows PNG encoder unavailable.");
         }
         let png = windows_sys::core::GUID::from_u128(0x557cf406_1a04_11d3_9a73_0000f81ef32e);
         let mut img = null_mut();
-        let ok = GdipCreateBitmapFromHBITMAP(out.bitmap, null_mut(), &mut img) == 0
-            && GdipSaveImageToFile(img.cast(), name.as_ptr(), &png, null()) == 0;
+        let ok = create(out.bitmap, null_mut(), &mut img) == 0
+            && write(img.cast(), name.as_ptr(), &png, null()) == 0;
         if !img.is_null() {
-            GdipDisposeImage(img.cast());
+            dispose(img.cast());
         }
-        GdiplusShutdown(token);
+        stop(token);
         if !ok {
             return Err("Could not write the PNG. Choose another location.");
         }

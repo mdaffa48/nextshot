@@ -87,7 +87,7 @@ impl Editor {
     fn ready(&self) -> bool {
         self.doc.crop.w() > 0 && self.doc.crop.h() > 0
     }
-    fn buttons(&self) -> Vec<(usize, Area)> {
+    fn buttons(&self) -> [(usize, Area); 14] {
         let r = self.doc.crop;
         let w = self.screen.w();
         let h = self.screen.h();
@@ -99,9 +99,9 @@ impl Editor {
             w - 56
         };
         let y = r.0 .1.min(h - 340).max(4);
-        let mut result = vec![];
-        for i in 0..8 {
-            result.push((i, Area::xy(x + 4, y + 4 + i as i32 * STEP, STEP, STEP)))
+        let mut result = [(0, Area::default()); 14];
+        for (i, button) in result[..8].iter_mut().enumerate() {
+            *button = (i, Area::xy(x + 4, y + 4 + i as i32 * STEP, STEP, STEP));
         }
         let length = BUTTONS.iter().sum::<i32>();
         let mut ax = (r.1 .0 - length).clamp(6, (w - length - 6).max(6));
@@ -120,7 +120,7 @@ impl Editor {
             };
         }
         for (i, width) in BUTTONS.into_iter().enumerate() {
-            result.push((i + 8, Area::xy(ax, ay, width, STEP)));
+            result[i + 8] = (i + 8, Area::xy(ax, ay, width, STEP));
             ax += width
         }
         result
@@ -145,17 +145,18 @@ impl Editor {
             None
         }
     }
-    unsafe fn toolbar(&self, dc: HDC) {
+    unsafe fn toolbar(&self, dc: HDC, band: Area) {
         let buttons = self.buttons();
         for (a, b) in [(0, 7), (8, 13)] {
-            panel(
-                dc,
-                Area(buttons[a].1 .0, buttons[b].1 .1).inset(-4),
-                DARK,
-                18,
-            )
+            let bounds = Area(buttons[a].1 .0, buttons[b].1 .1).inset(-4);
+            if band.intersects(bounds) {
+                panel(dc, bounds, DARK, 18)
+            }
         }
         for (i, r) in buttons {
+            if !band.intersects(r) {
+                continue;
+            }
             let selected = i < 6 && TOOLS[i] == self.tool;
             if selected || i == 12 {
                 panel(dc, r.inset(2), ACTIVE, 13)
@@ -163,10 +164,7 @@ impl Editor {
                 panel(dc, r.inset(2), 0x453c38, 13)
             }
             let P(x, y) = r.0 + P(20, 20);
-            let sym = |pts: &[P]| {
-                let abs: Vec<_> = pts.iter().map(|&p| P(x, y) + p).collect();
-                line(dc, &abs, WHITE, 2)
-            };
+            let sym = |pts: &[P]| line(dc, P(x, y), pts, WHITE, 2);
             match i {
                 0 => {
                     for (u, v) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
@@ -244,17 +242,44 @@ impl Editor {
         let dc = self.back.dc;
         let w = self.screen.w();
         let h = self.screen.h();
+        let dest = GetDC(self.hwnd);
+        if dest.is_null() {
+            return;
+        }
+        // Keep annotation coordinates in desktop space. GDI clips to the
+        // scratch bitmap and only the valid rows of the last strip are copied.
+        let focus = if self.input.is_none() {
+            self.pick(self.pointer)
+                .or(self.selected)
+                .map(|i| self.doc.marks[i].bounds().inset(-4))
+        } else {
+            None
+        };
+        for y in (0..h).step_by(STRIP_HEIGHT as usize) {
+            let height = STRIP_HEIGHT.min(h - y);
+            SetViewportOrgEx(dc, 0, -y, null_mut());
+            self.paint_strip(Area::xy(0, y, w, height), focus);
+            BitBlt(dest, 0, y, w, height, dc, 0, y, SRCCOPY);
+        }
+        SetViewportOrgEx(dc, 0, 0, null_mut());
+        ReleaseDC(self.hwnd, dest);
+    }
+    unsafe fn paint_strip(&self, band: Area, focus: Option<Area>) {
+        let dc = self.back.dc;
+        let w = band.w();
+        let y = band.0 .1;
+        let h = band.h();
         let r = self.doc.crop;
-        PatBlt(dc, 0, 0, w, h, BLACKNESS);
+        PatBlt(dc, 0, y, w, h, BLACKNESS);
         GdiAlphaBlend(
             dc,
             0,
-            0,
+            y,
             w,
             h,
             self.src.dc,
             0,
-            0,
+            y,
             w,
             h,
             BLENDFUNCTION {
@@ -265,37 +290,42 @@ impl Editor {
             },
         );
         if self.ready() {
-            BitBlt(
-                dc,
-                r.0 .0,
-                r.0 .1,
-                r.w(),
-                r.h(),
-                self.src.dc,
-                r.0 .0,
-                r.0 .1,
-                SRCCOPY,
-            );
-            let state = SaveDC(dc);
-            IntersectClipRect(dc, r.0 .0, r.0 .1, r.1 .0, r.1 .1);
-            for (i, m) in self.doc.marks.iter().enumerate() {
-                if self.input.as_ref().and_then(|a| a.index) != Some(i) {
+            if band.intersects(r) {
+                let top = y.max(r.0 .1);
+                let rows = (y + h).min(r.1 .1) - top;
+                BitBlt(
+                    dc,
+                    r.0 .0,
+                    top,
+                    r.w(),
+                    rows,
+                    self.src.dc,
+                    r.0 .0,
+                    top,
+                    SRCCOPY,
+                );
+                let state = SaveDC(dc);
+                IntersectClipRect(dc, r.0 .0, top, r.1 .0, top + rows);
+                for (i, m) in self.doc.marks.iter().enumerate() {
+                    if self.input.as_ref().and_then(|a| a.index) != Some(i)
+                        && band.intersects(m.bounds().inset(-2))
+                    {
+                        draw(dc, m)
+                    }
+                }
+                if let Some(Drag::Draw(m)) = &self.drag {
                     draw(dc, m)
                 }
-            }
-            if let Some(Drag::Draw(m)) = &self.drag {
-                draw(dc, m)
-            }
-            if self.input.is_none() {
-                if let Some(i) = self.pick(self.pointer).or(self.selected) {
-                    let mut rr = rect(self.doc.marks[i].bounds().inset(-4));
-                    DrawFocusRect(dc, &mut rr);
+                if let Some(bounds) = focus {
+                    DrawFocusRect(dc, &rect(bounds));
                 }
+                RestoreDC(dc, state);
             }
-            RestoreDC(dc, state);
-            outline(dc, r.inset(-1), WHITE, 2);
-            for P(x, y) in r.handles() {
-                panel(dc, Area::xy(x - 5, y - 5, 10, 10), WHITE, 12)
+            if band.intersects(r.inset(-6)) {
+                outline(dc, r.inset(-1), WHITE, 2);
+                for P(x, y) in r.handles() {
+                    panel(dc, Area::xy(x - 5, y - 5, 10, 10), WHITE, 12)
+                }
             }
             let y = if r.0 .1 >= 46 {
                 r.0 .1 - 44
@@ -303,31 +333,36 @@ impl Editor {
                 r.0 .1 + 10
             };
             let tag = Area::xy(r.0 .0.min(w - 236), y, 230, 33);
-            panel(dc, tag, DARK, 14);
-            DrawIconEx(
-                dc,
-                tag.0 .0 + 8,
-                tag.0 .1 + 6,
-                LoadIconW(GetModuleHandleW(null()), 1 as *const u16),
-                20,
-                20,
-                0,
-                null_mut(),
-                DI_NORMAL,
-            );
-            label(
-                dc,
-                Area(tag.0 + P(24, 0), tag.1),
-                &format!("nextshot   |   {} × {} px", r.w(), r.h()),
-                15,
-                WHITE,
-                CENTER,
-            );
+            if band.intersects(tag) {
+                panel(dc, tag, DARK, 14);
+                DrawIconEx(
+                    dc,
+                    tag.0 .0 + 8,
+                    tag.0 .1 + 6,
+                    LoadIconW(GetModuleHandleW(null()), 1 as *const u16),
+                    20,
+                    20,
+                    0,
+                    null_mut(),
+                    DI_NORMAL,
+                );
+                label(
+                    dc,
+                    Area(tag.0 + P(24, 0), tag.1),
+                    &format!("nextshot   |   {} × {} px", r.w(), r.h()),
+                    15,
+                    WHITE,
+                    CENTER,
+                );
+            }
             if !matches!(self.drag, Some(Drag::Crop(..))) {
-                self.toolbar(dc)
+                self.toolbar(dc, band)
             }
         } else {
             let hint = Area::xy((w - 334) / 2, 28, 334, 40);
+            if !band.intersects(hint) {
+                return;
+            }
             panel(dc, hint, DARK, 16);
             label(
                 dc,
@@ -338,9 +373,6 @@ impl Editor {
                 CENTER,
             );
         }
-        let dest = GetDC(self.hwnd);
-        BitBlt(dest, 0, 0, w, h, dc, 0, 0, SRCCOPY);
-        ReleaseDC(self.hwnd, dest);
     }
     unsafe fn edit(&mut self, p: P) {
         let mark = self
@@ -422,10 +454,14 @@ impl Editor {
             0..=5 => self.set_tool(TOOLS[i]),
             6 | 7 => {
                 if i == 6 {
-                    let Some(c) = choose_color(self.hwnd, self.color) else {
-                        return Action::None;
-                    };
-                    self.color = c
+                    match choose_color(self.hwnd, self.color) {
+                        Ok(Some(c)) => self.color = c,
+                        Ok(None) => return Action::None,
+                        Err(s) => {
+                            warn(self.hwnd, s);
+                            return Action::None;
+                        }
+                    }
                 } else {
                     let sizes = if self.tool == Text {
                         [14, 18, 22, 26, 34, 48, 64]

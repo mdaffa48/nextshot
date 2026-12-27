@@ -11,7 +11,7 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 8
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
       - name: Measure v0.1.0
@@ -26,3 +26,46 @@ jobs:
           7z x setup.exe nextshot.exe -obaseline -y
           if ((Get-FileHash baseline/nextshot.exe).Hash -ne 'aedcbf8e630b262adc14cde4feefa47142d8df9d73f30556dce369f56cd6ac6e') { throw 'Executable checksum mismatch' }
           ./scripts/measure-memory.ps1 -Exe baseline/nextshot.exe | ConvertTo-Csv
+      - name: Build the optimized executable
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.90.0-x86_64-pc-windows-gnu --profile minimal
+          if ($LASTEXITCODE) { throw 'Failed to install Rust' }
+          cargo +1.90.0-x86_64-pc-windows-gnu test --locked
+          if ($LASTEXITCODE) { throw 'Tests failed' }
+          cargo +1.90.0-x86_64-pc-windows-gnu build --release --locked
+      - name: Measure current build
+        shell: pwsh
+        run: ./scripts/measure-memory.ps1 -Exe target/release/nextshot.exe | ConvertTo-Csv
+      - name: Compare at 1080p if the runner supports it
+        shell: pwsh
+        run: |
+          # CDS_FULLSCREEN requests a temporary display mode for this VM only.
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.Runtime.InteropServices;
+          public static class ScreenMode {
+              [DllImport("user32.dll", CharSet=CharSet.Unicode)]
+              public static extern int ChangeDisplaySettings(byte[] mode, uint flags);
+              public static int Set(int width, int height) {
+                  // DEVMODEW, with only DM_PELSWIDTH and DM_PELSHEIGHT set.
+                  var mode = new byte[220];
+                  mode[68] = 220;
+                  BitConverter.GetBytes(0x180000).CopyTo(mode,72);
+                  BitConverter.GetBytes(width).CopyTo(mode,172);
+                  BitConverter.GetBytes(height).CopyTo(mode,176);
+                  return ChangeDisplaySettings(mode, 4);
+              }
+          }
+          '@
+          $result = [ScreenMode]::Set(1920,1080)
+          if ($result -ne 0) { Write-Host "1080p unavailable ($result)"; return }
+          try {
+            Start-Sleep -Seconds 1
+            Write-Host 'v0.1.0'
+            ./scripts/measure-memory.ps1 -Exe baseline/nextshot.exe | ConvertTo-Csv
+            Write-Host 'Current'
+            ./scripts/measure-memory.ps1 -Exe target/release/nextshot.exe | ConvertTo-Csv
+          } finally {
+            [void][ScreenMode]::ChangeDisplaySettings($null,0)
+          }
