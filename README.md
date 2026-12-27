@@ -4,7 +4,7 @@
 
 A small Windows screenshot utility written in Rust. Press **Print Screen**, drag to select a region, annotate it, then copy the image or save a PNG. Captures stay on your computer.
 
-[Download the x64 preview installer](https://github.com/mdaffa48/nextshot/releases/download/v0.1.0/nextshot-setup.exe) · [Release notes and checksums](https://github.com/mdaffa48/nextshot/releases/tag/v0.1.0)
+[Download the x64 preview installer](https://raw.githubusercontent.com/mdaffa48/nextshot/1728e6038958196a548bb4723903ea66704462f4/v0.1.0/nextshot-setup.exe) · [Release notes and checksums](https://github.com/mdaffa48/nextshot/releases/tag/v0.1.0)
 
 ![The running nextshot editor with a selected region, arrow, text and rectangle](assets/preview.png)
 
@@ -19,7 +19,7 @@ Run `nextshot-setup.exe` on 64-bit Windows 10 or 11. This preview is unsigned. T
 - If Snipping Tool still opens, sign out and back in. Check **Settings → Accessibility → Keyboard** on Windows 11. Other screenshot apps can also reserve the key.
 - Uninstall from **Settings → Apps**. Setup removes the login entry and restores the previous Print Screen preference if it still has the value set by setup.
 
-Both options are checked by default. You can also run the standalone `nextshot.exe`. The standalone build leaves Windows' Print Screen preference unchanged.
+Both options are checked by default. You can also run the standalone [`nextshot.exe`](https://raw.githubusercontent.com/mdaffa48/nextshot/1728e6038958196a548bb4723903ea66704462f4/v0.1.0/nextshot.exe). The standalone build leaves Windows' Print Screen preference unchanged.
 
 ## Capture and edit
 
