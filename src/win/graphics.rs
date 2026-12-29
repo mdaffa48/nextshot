@@ -41,7 +41,13 @@ impl Surface {
         SetBkMode(dc, TRANSPARENT as i32);
         Some(Self { dc, bitmap, old })
     }
-    pub unsafe fn snapshot(area: Area) -> Option<(Self, Self)> {
+    pub unsafe fn snapshot() -> Option<(Self, Area)> {
+        let area = Area::xy(
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        );
         let screen = GetDC(null_mut());
         if screen.is_null() {
             return None;
@@ -62,11 +68,26 @@ impl Surface {
             {
                 return None;
             }
-            let buf = Self::new(screen, area.w(), area.h().min(STRIP_HEIGHT))?;
-            Some((src, buf))
+            Some((src, area))
         })();
         ReleaseDC(null_mut(), screen);
         result
+    }
+    pub unsafe fn copy_to_clipboard(mut self, hwnd: HWND) -> Result<(), &'static str> {
+        self.detach();
+        if OpenClipboard(hwnd) == 0 {
+            return Err("Clipboard busy. Try again.");
+        }
+        const CF_BITMAP: u32 = 2;
+        let ok = EmptyClipboard() != 0 && !SetClipboardData(CF_BITMAP, self.bitmap).is_null();
+        if ok {
+            self.bitmap = null_mut();
+        }
+        CloseClipboard();
+        if !ok {
+            return Err("Could not copy the image.");
+        }
+        Ok(())
     }
     unsafe fn detach(&mut self) {
         if !self.old.is_null() {
@@ -136,6 +157,14 @@ pub unsafe fn outline(dc: HDC, r: Area, c: u32, n: i32) {
     let P(a, b) = r.1;
     line(dc, P(0, 0), &[r.0, P(a, y), r.1, P(x, b), r.0], c, n);
 }
+pub unsafe fn polygon(dc: HDC, points: &[POINT], color: u32) {
+    let brush = SelectObject(dc, GetStockObject(DC_BRUSH));
+    let pen = SelectObject(dc, GetStockObject(NULL_PEN));
+    SetDCBrushColor(dc, color);
+    Polygon(dc, points.as_ptr(), points.len() as i32);
+    SelectObject(dc, pen);
+    SelectObject(dc, brush);
+}
 pub unsafe fn draw(dc: HDC, m: &Mark) {
     let (a, b, n, c) = (m.a, m.b, m.size, m.color);
     let r = Area::new(a, b);
@@ -164,12 +193,7 @@ pub unsafe fn draw(dc: HDC, m: &Mark) {
             let head = m.head().map(|P(x, y)| POINT { x, y });
             let center = P((head[1].x + head[2].x) / 2, (head[1].y + head[2].y) / 2);
             line(dc, P(0, 0), &[a, center], c, n);
-            let brush = SelectObject(dc, GetStockObject(DC_BRUSH));
-            let pen = SelectObject(dc, GetStockObject(NULL_PEN));
-            SetDCBrushColor(dc, c);
-            Polygon(dc, head.as_ptr(), 3);
-            SelectObject(dc, brush);
-            SelectObject(dc, pen);
+            polygon(dc, &head, c);
         }
         Tool::Text => {
             label(dc, r, &m.text, n, c, DT_NOCLIP);
@@ -269,8 +293,8 @@ pub unsafe fn export(
     for m in &doc.marks {
         draw(out.dc, m)
     }
-    out.detach();
     if save {
+        out.detach();
         let encoder = Library::system(w!("gdiplus.dll"))?;
         let start = bind!(encoder, GdiPlus::GdiplusStartup, (*mut usize, *const GdiplusStartupInput, *mut GdiplusStartupOutput) -> Status);
         let stop = bind!(encoder, GdiPlus::GdiplusShutdown, (usize) -> ());
@@ -298,18 +322,7 @@ pub unsafe fn export(
             return Err("Could not write the PNG. Choose another location.");
         }
     } else {
-        if OpenClipboard(hwnd) == 0 {
-            return Err("Clipboard busy. Try again.");
-        }
-        const CF_BITMAP: u32 = 2;
-        let ok = EmptyClipboard() != 0 && !SetClipboardData(CF_BITMAP, out.bitmap).is_null();
-        if ok {
-            out.bitmap = null_mut()
-        } // Clipboard now owns the bitmap.
-        CloseClipboard();
-        if !ok {
-            return Err("Could not copy the image.");
-        }
+        out.copy_to_clipboard(hwnd)?;
     }
     Ok(true)
 }

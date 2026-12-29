@@ -1,14 +1,15 @@
 use crate::model::*;
 use std::{
+    cell::Cell,
     mem::{size_of, zeroed},
-    ptr::{null, null_mut},
+    ptr::{null, null_mut, without_provenance},
 };
 use windows_sys::{
     core::w,
     Win32::{
         Foundation::*,
         Graphics::Gdi::*,
-        System::{DataExchange::*, LibraryLoader::*, Registry::*},
+        System::{DataExchange::*, LibraryLoader::*, Registry::*, Threading::GetCurrentThreadId},
         UI::{
             Controls::Dialogs::*, HiDpi::*, Input::KeyboardAndMouse::*, Shell::*,
             WindowsAndMessaging::*,
@@ -16,17 +17,29 @@ use windows_sys::{
     },
 };
 mod graphics;
+mod update;
 use graphics::*;
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
 mod editor;
-use editor::{Action, Editor};
+use editor::Editor;
+#[derive(Clone, Copy, PartialEq)]
+enum Action {
+    None,
+    Capture,
+    CopyScreen,
+    Exit,
+    Settings,
+}
 const TRAY: u32 = WM_APP + 1;
 const TRAY_EVENT: u32 = WM_APP + 4;
 const REFRESH: u32 = WM_APP + 5;
 const STOP: u32 = WM_APP + 2;
 const CANCEL: u32 = WM_APP + 3;
+const UPDATE_FAILED: u32 = WM_APP + 6;
+const COPY_SCREEN: i32 = 100;
+const APP_ICON: *const u16 = without_provenance(1);
 const CLASS: *const u16 = w!("nextshot.TrayWindow.1");
 const KEY: *const u16 = w!("Software\\nextshot");
 const RUN: *const u16 = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
@@ -124,9 +137,50 @@ unsafe fn preferred() -> usize {
         0
     }
 }
+thread_local! {
+    static PRINT_HOOK: Cell<HHOOK> = const { Cell::new(null_mut()) };
+    static PRINT_DOWN: Cell<bool> = const { Cell::new(false) };
+}
+unsafe extern "system" fn print_screen(code: i32, wp: usize, lp: isize) -> isize {
+    if code == HC_ACTION as i32 && (*(lp as *const KBDLLHOOKSTRUCT)).vkCode == VK_SNAPSHOT as u32 {
+        match wp as u32 {
+            WM_KEYUP | WM_SYSKEYUP if PRINT_DOWN.replace(false) => return 1,
+            WM_KEYDOWN if PRINT_DOWN.get() => return 1,
+            WM_KEYDOWN
+                if [VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN]
+                    .iter()
+                    .all(|&key| GetAsyncKeyState(key as i32) >= 0) =>
+            {
+                PRINT_DOWN.set(true);
+                PostThreadMessageW(GetCurrentThreadId(), WM_HOTKEY, 0, 0);
+                return 1;
+            }
+            _ => (),
+        }
+    }
+    CallNextHookEx(null_mut(), code, wp, lp)
+}
 unsafe fn register(hwnd: HWND, i: usize) -> bool {
+    if i == 0 {
+        let hook = SetWindowsHookExW(
+            WH_KEYBOARD_LL,
+            Some(print_screen),
+            GetModuleHandleW(null()),
+            0,
+        );
+        PRINT_HOOK.set(hook);
+        return !hook.is_null();
+    }
     let (mods, key, _) = KEYS[i];
     RegisterHotKey(hwnd, i as i32 + 1, mods | MOD_NOREPEAT, key) != 0
+}
+unsafe fn unregister(hwnd: HWND, i: usize) {
+    if i == 0 {
+        UnhookWindowsHookEx(PRINT_HOOK.replace(null_mut()));
+        PRINT_DOWN.set(false);
+    } else {
+        UnregisterHotKey(hwnd, i as i32 + 1);
+    }
 }
 unsafe fn tray(hwnd: HWND, cmd: u32, active: Option<usize>) {
     let mut data = NOTIFYICONDATAW {
@@ -135,7 +189,7 @@ unsafe fn tray(hwnd: HWND, cmd: u32, active: Option<usize>) {
         uID: 1,
         uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
         uCallbackMessage: TRAY,
-        hIcon: LoadIconW(GetModuleHandleW(null()), 1 as *const u16),
+        hIcon: LoadIconW(GetModuleHandleW(null()), APP_ICON),
         ..zeroed()
     };
     let tip = wide(&format!(
@@ -145,10 +199,18 @@ unsafe fn tray(hwnd: HWND, cmd: u32, active: Option<usize>) {
     data.szTip[..tip.len()].copy_from_slice(&tip);
     Shell_NotifyIconW(cmd, &data);
 }
-unsafe fn menu(hwnd: HWND, active: &mut Option<usize>, editing: bool) -> i32 {
+unsafe fn menu(
+    hwnd: HWND,
+    overlay: HWND,
+    active: &mut Option<usize>,
+    update_available: bool,
+) -> i32 {
+    let editing = !overlay.is_null();
+    let owner = if editing { overlay } else { hwnd };
     let menu = CreatePopupMenu();
     if !editing {
         menu_item(menu, 1, "Capture area", false);
+        menu_item(menu, COPY_SCREEN as usize, "Copy full screen", false);
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
     }
     for (i, (_, _, name)) in KEYS.iter().enumerate() {
@@ -158,14 +220,17 @@ unsafe fn menu(hwnd: HWND, active: &mut Option<usize>, editing: bool) -> i32 {
     menu_item(menu, 2, "Start at sign-in", auto_start());
     menu_item(menu, 3, "Windows Print Screen settings…", false);
     if !editing {
-        menu_item(menu, 4, "Exit nextshot", false)
+        if update_available {
+            menu_item(menu, 5, "Update available", false);
+        }
+        menu_item(menu, 4, "Exit", false)
     }
-    let id = popup(hwnd, menu);
+    let id = popup(owner, menu);
     match id {
-        2 => toggle_start(hwnd),
+        2 => toggle_start(owner),
         3 => {
             ShellExecuteW(
-                hwnd,
+                owner,
                 w!("open"),
                 w!("ms-settings:easeofaccess-keyboard"),
                 null(),
@@ -176,11 +241,11 @@ unsafe fn menu(hwnd: HWND, active: &mut Option<usize>, editing: bool) -> i32 {
         10..=14 => {
             let index = id as usize - 10;
             if *active != Some(index) && !register(hwnd, index) {
-                warn(hwnd,"Shortcut in use. Turn off the Windows Print Screen shortcut in Accessibility → Keyboard or select another shortcut.");
+                warn(owner,"Shortcut in use. Turn off the Windows Print Screen shortcut in Accessibility → Keyboard or select another shortcut.");
             } else {
                 if let Some(old) = *active {
                     if old != index {
-                        UnregisterHotKey(hwnd, old as i32 + 1);
+                        unregister(hwnd, old);
                     }
                 }
                 *active = Some(index);
@@ -252,7 +317,7 @@ pub unsafe fn run() {
         lpfnWndProc: Some(proc),
         hInstance: module,
         lpszClassName: CLASS,
-        hIcon: LoadIconW(module, 1 as *const u16),
+        hIcon: LoadIconW(module, APP_ICON),
         ..zeroed()
     };
     RegisterClassW(&class);
@@ -278,21 +343,35 @@ pub unsafe fn run() {
     let mut active = std::iter::once(want)
         .chain(1..KEYS.len())
         .find(|&i| register(hwnd, i));
+    let copy_registered = RegisterHotKey(
+        hwnd,
+        COPY_SCREEN,
+        MOD_SHIFT | MOD_NOREPEAT,
+        VK_SNAPSHOT as u32,
+    ) != 0;
 
     tray(hwnd, NIM_ADD, active);
     if active != Some(want) {
         let alt = active.map(|i| KEYS[i].2).unwrap_or("the tray icon");
         warn(hwnd,&format!("{} is in use. Use {} for now. To free Print Screen, turn off its shortcut in Windows Settings → Accessibility → Keyboard and sign out, then back in.",KEYS[want].2,alt));
     }
+    if !copy_registered {
+        warn(
+            hwnd,
+            "Shift + Print Screen is in use. Choose Copy full screen from the tray menu instead.",
+        );
+    }
     if arg.as_deref() == Some(std::ffi::OsStr::new("--capture")) {
         PostMessageW(hwnd, WM_HOTKEY, 0, 0);
     }
     let mut editor: Option<Editor> = None;
     let mut overlay: HWND = null_mut();
+    let checks = update::checks();
+    let mut release = None;
+    let mut updating = false;
     let mut msg: MSG = zeroed();
     while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-        let mut capture = false;
-        let mut action = Action::None;
+        let mut action;
         match msg.message {
             STOP if msg.hwnd == overlay => action = Action::Exit,
             STOP => break,
@@ -301,14 +380,51 @@ pub unsafe fn run() {
                 continue;
             }
             CANCEL => action = Action::Exit,
-            WM_HOTKEY => capture = true,
+            UPDATE_FAILED if updating => {
+                updating = false;
+                warn(
+                    hwnd,
+                    "Could not download, verify or start the update. Try again later.",
+                );
+                continue;
+            }
+            WM_HOTKEY if updating => continue,
+            WM_HOTKEY if msg.wParam == COPY_SCREEN as usize => action = Action::CopyScreen,
+            WM_HOTKEY => action = Action::Capture,
             TRAY_EVENT => match msg.lParam as u32 {
-                WM_LBUTTONUP => capture = true,
-                WM_RBUTTONUP => match menu(hwnd, &mut active, editor.is_some()) {
-                    1 => capture = true,
-                    4 => break,
-                    _ => continue,
-                },
+                WM_LBUTTONUP if !updating => action = Action::Capture,
+                WM_RBUTTONUP => {
+                    if updating {
+                        let progress = CreatePopupMenu();
+                        AppendMenuW(progress, MF_GRAYED, 0, w!("Updating…"));
+                        popup(hwnd, progress);
+                        continue;
+                    }
+                    for result in checks.try_iter() {
+                        release = result;
+                    }
+                    match menu(hwnd, overlay, &mut active, release.is_some()) {
+                        1 => action = Action::Capture,
+                        COPY_SCREEN => action = Action::CopyScreen,
+                        4 => break,
+                        5 => {
+                            if let Some(update) = release.clone() {
+                                updating = true;
+                                let target = hwnd as usize;
+                                std::thread::spawn(move || {
+                                    let message = if update.install().is_some() {
+                                        STOP
+                                    } else {
+                                        UPDATE_FAILED
+                                    };
+                                    PostMessageW(target as HWND, message, 0, 0);
+                                });
+                            }
+                            continue;
+                        }
+                        _ => continue,
+                    }
+                }
                 _ => continue,
             },
             WM_PAINT if msg.hwnd == overlay => {
@@ -328,7 +444,16 @@ pub unsafe fn run() {
                 }
             }
         }
-        if capture && editor.is_none() {
+        if action == Action::CopyScreen && editor.is_none() {
+            if let Err(error) = Surface::snapshot()
+                .ok_or("Cannot capture the desktop.")
+                .and_then(|(src, _)| src.copy_to_clipboard(hwnd))
+            {
+                warn(hwnd, error);
+            }
+            continue;
+        }
+        if action == Action::Capture && editor.is_none() {
             overlay = CreateWindowExW(
                 WS_EX_TOOLWINDOW,
                 CLASS,
@@ -351,7 +476,7 @@ pub unsafe fn run() {
                 warn(hwnd, "Cannot capture the desktop.");
             }
         }
-        if action == Action::Settings && menu(overlay, &mut active, true) == 3 {
+        if action == Action::Settings && menu(hwnd, overlay, &mut active, false) == 3 {
             action = Action::Exit
         }
         if action == Action::Exit {
@@ -372,7 +497,10 @@ pub unsafe fn run() {
     }
     tray(hwnd, NIM_DELETE, active);
     if let Some(i) = active {
-        UnregisterHotKey(hwnd, i as i32 + 1);
+        unregister(hwnd, i);
+    }
+    if copy_registered {
+        UnregisterHotKey(hwnd, COPY_SCREEN);
     }
     DestroyWindow(hwnd);
 }

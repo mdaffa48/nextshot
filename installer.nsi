@@ -3,9 +3,9 @@ Unicode true
 RequestExecutionLevel user
 ManifestDPIAware true
 Name "nextshot"
-VIProductVersion "0.1.1.0"
-VIAddVersionKey "FileVersion" "0.1.1"
-VIAddVersionKey "ProductVersion" "0.1.1"
+VIProductVersion "0.2.0.0"
+VIAddVersionKey "FileVersion" "0.2.0"
+VIAddVersionKey "ProductVersion" "0.2.0"
 VIAddVersionKey "ProductName" "nextshot"
 VIAddVersionKey "FileDescription" "nextshot setup"
 VIAddVersionKey "LegalCopyright" "mdaffa48"
@@ -16,10 +16,28 @@ SetCompressor /SOLID lzma
 !include "LogicLib.nsh"
 !include "Sections.nsh"
 !include "x64.nsh"
+!include "FileFunc.nsh"
+Var Updating
 Function .onInit
   ${IfNot} ${RunningX64}
     MessageBox MB_ICONSTOP "nextshot requires 64-bit Windows."
     Abort
+  ${EndIf}
+  ${GetParameters} $0
+  ${GetOptions} $0 "/UPDATE" $1
+  ${IfNot} ${Errors}
+    StrCpy $Updating 1
+    SetSilent silent
+  ${EndIf}
+FunctionEnd
+Function .onInstSuccess
+  ${If} $Updating == 1
+    Exec '"$INSTDIR\nextshot.exe"'
+  ${EndIf}
+FunctionEnd
+Function .onInstFailed
+  ${If} $Updating == 1
+    MessageBox MB_ICONSTOP "Could not update nextshot. Run the installer again."
   ${EndIf}
 FunctionEnd
 !define MUI_ICON "assets\nextshot.ico"
@@ -56,7 +74,7 @@ Section "nextshot (x64)" Main
   WriteUninstaller "$INSTDIR\uninstall.exe"
   CreateShortcut "$SMPROGRAMS\nextshot.lnk" "$INSTDIR\nextshot.exe"
   WriteRegStr HKCU "${UNINSTALL}" "DisplayName" "nextshot"
-  WriteRegStr HKCU "${UNINSTALL}" "DisplayVersion" "0.1.1"
+  WriteRegStr HKCU "${UNINSTALL}" "DisplayVersion" "0.2.0"
   WriteRegStr HKCU "${UNINSTALL}" "Publisher" "mdaffa48"
   WriteRegStr HKCU "${UNINSTALL}" "DisplayIcon" "$INSTDIR\nextshot.exe"
   WriteRegStr HKCU "${UNINSTALL}" "UninstallString" '"$INSTDIR\uninstall.exe"'
@@ -65,10 +83,15 @@ Section "nextshot (x64)" Main
 SectionEnd
 
 Section "Start at sign-in" Login
-  WriteRegStr HKCU "${RUN}" "nextshot" '"$INSTDIR\nextshot.exe"'
+  ${If} $Updating != 1
+    WriteRegStr HKCU "${RUN}" "nextshot" '"$INSTDIR\nextshot.exe"'
+  ${EndIf}
 SectionEnd
 
 Section "Use Print Screen" Shortcut
+  ${If} $Updating == 1
+    Return
+  ${EndIf}
   ; Back up absence separately from an explicit 0 or 1. Preserve the original on upgrade.
   ClearErrors
   ReadRegDWORD $0 HKCU "${APP}" "OriginalSnipping"
@@ -84,6 +107,9 @@ Section "Use Print Screen" Shortcut
   WriteRegDWORD HKCU "${APP}" "Hotkey" 0
 SectionEnd
 Section "-Preferences"
+  ${If} $Updating == 1
+    Return
+  ${EndIf}
   ${IfNot} ${SectionIsSelected} ${Login}
     DeleteRegValue HKCU "${RUN}" "nextshot"
   ${EndIf}

@@ -4,6 +4,8 @@ const TOOLS: [Tool; 6] = [Move, Pen, Arrow, Rect, Fill, Text];
 const STEP: i32 = 40;
 const BUTTONS: [i32; 6] = [40, 40, 44, 88, 90, 40];
 const CENTER: u32 = DT_SINGLELINE | DT_CENTER | DT_VCENTER;
+const HINT_BG: u32 = 0x2b221e;
+const KEY_INK: u32 = 0xd8f16a;
 enum Drag {
     Crop(Area, Option<usize>),
     All(Area),
@@ -40,21 +42,10 @@ pub struct Editor {
     start: P,
     pointer: P,
 }
-#[derive(Clone, Copy, PartialEq)]
-pub enum Action {
-    None,
-    Exit,
-    Settings,
-}
 impl Editor {
     pub unsafe fn start(hwnd: HWND) -> Option<Self> {
-        let area = Area::xy(
-            GetSystemMetrics(SM_XVIRTUALSCREEN),
-            GetSystemMetrics(SM_YVIRTUALSCREEN),
-            GetSystemMetrics(SM_CXVIRTUALSCREEN),
-            GetSystemMetrics(SM_CYVIRTUALSCREEN),
-        );
-        let (src, back) = Surface::snapshot(area)?;
+        let (src, area) = Surface::snapshot()?;
+        let back = Surface::new(src.dc, area.w(), area.h().min(STRIP_HEIGHT))?;
         let ed = Self {
             hwnd,
             screen: Area::xy(0, 0, area.w(), area.h()),
@@ -238,6 +229,90 @@ impl Editor {
             }
         }
     }
+    unsafe fn capture_hint(&self) {
+        let dc = self.back.dc;
+        let prompt = "Drag to select an area";
+        let instruction = label(dc, Area::default(), prompt, 15, WHITE, DT_CALCRECT).w();
+        let cancel = label(dc, Area::default(), "Cancel", 14, WHITE, DT_CALCRECT).w();
+        let width = 2 * (15 + 34 + 9 + 15) + 1 + instruction + cancel;
+        let x = (self.screen.w() - width) / 2;
+        let divider = x + 15 + 34 + 9 + instruction + 15;
+        panel(dc, Area::xy(x, 28, width, 48), HINT_BG, 24);
+        let drag_key = Area::xy(x + 15, 40, 34, 25);
+        let esc_key = Area::xy(divider + 16, 40, 34, 25);
+        for key in [drag_key, esc_key] {
+            panel(dc, key, 0x6f7742, 12);
+            panel(dc, key.inset(1), 0x3e3c20, 10);
+        }
+        let origin = drag_key.0 + P(8, 3);
+        for stroke in [
+            [P(5, 3), P(3, 3), P(3, 5)],
+            [P(3, 12), P(3, 15), P(5, 15)],
+            [P(12, 3), P(15, 3), P(15, 5)],
+        ] {
+            line(dc, origin, &stroke, KEY_INK, 2);
+        }
+        for p in [P(3, 8), P(8, 3)] {
+            panel(
+                dc,
+                Area::xy(origin.0 + p.0 - 1, origin.1 + p.1 - 1, 2, 2),
+                KEY_INK,
+                2,
+            );
+        }
+        let arrow = [P(8, 8), P(16, 11), P(12, 12), P(11, 16)].map(|p| {
+            let P(x, y) = origin + p;
+            POINT { x, y }
+        });
+        polygon(dc, &arrow, KEY_INK);
+        label(
+            dc,
+            Area::xy(drag_key.1 .0 + 9, 28, instruction, 48),
+            prompt,
+            15,
+            0xfcf8f6,
+            CENTER,
+        );
+        line(dc, P(divider, 40), &[P(0, 0), P(0, 25)], 0x554b45, 1);
+        label(dc, esc_key, "Esc", 12, KEY_INK, CENTER);
+        label(
+            dc,
+            Area::xy(esc_key.1 .0 + 9, 28, cancel, 48),
+            "Cancel",
+            14,
+            0xede6e2,
+            CENTER,
+        );
+    }
+    unsafe fn size_tag(&self, y: i32) {
+        let dc = self.back.dc;
+        let r = self.doc.crop;
+        let dimensions = format!("{} × {}", r.w(), r.h());
+        let text = label(dc, Area::default(), &dimensions, 14, WHITE, DT_CALCRECT).w();
+        let width = 11 + 16 + 8 + text + 8 + 14 + 11;
+        let x = r.0 .0.min(self.screen.w() - width - 6).max(0);
+        panel(dc, Area::xy(x, y, width, 32), HINT_BG, 16);
+        let origin = P(x + 11, y + 8);
+        line(dc, origin, &[P(9, 3), P(13, 3), P(13, 7)], MINT, 2);
+        line(dc, origin, &[P(3, 9), P(3, 13), P(7, 13)], MINT, 2);
+        line(dc, origin, &[P(3, 13), P(13, 3)], MINT, 2);
+        label(
+            dc,
+            Area::xy(x + 35, y, text, 32),
+            &dimensions,
+            14,
+            0xfcf8f6,
+            CENTER,
+        );
+        label(
+            dc,
+            Area::xy(x + 43 + text, y, 14, 32),
+            "px",
+            12,
+            0xd9cfc9,
+            CENTER,
+        );
+    }
     pub unsafe fn paint(&self) {
         let dc = self.back.dc;
         let w = self.screen.w();
@@ -327,51 +402,19 @@ impl Editor {
                     panel(dc, Area::xy(x - 5, y - 5, 10, 10), WHITE, 12)
                 }
             }
-            let y = if r.0 .1 >= 46 {
-                r.0 .1 - 44
+            let y = if r.0 .1 > 48 {
+                r.0 .1 - 43
             } else {
                 r.0 .1 + 10
             };
-            let tag = Area::xy(r.0 .0.min(w - 236), y, 230, 33);
-            if band.intersects(tag) {
-                panel(dc, tag, DARK, 14);
-                DrawIconEx(
-                    dc,
-                    tag.0 .0 + 8,
-                    tag.0 .1 + 6,
-                    LoadIconW(GetModuleHandleW(null()), 1 as *const u16),
-                    20,
-                    20,
-                    0,
-                    null_mut(),
-                    DI_NORMAL,
-                );
-                label(
-                    dc,
-                    Area(tag.0 + P(24, 0), tag.1),
-                    &format!("nextshot   |   {} × {} px", r.w(), r.h()),
-                    15,
-                    WHITE,
-                    CENTER,
-                );
+            if band.intersects(Area::xy(0, y, w, 32)) {
+                self.size_tag(y);
             }
             if !matches!(self.drag, Some(Drag::Crop(..))) {
                 self.toolbar(dc, band)
             }
-        } else {
-            let hint = Area::xy((w - 334) / 2, 28, 334, 40);
-            if !band.intersects(hint) {
-                return;
-            }
-            panel(dc, hint, DARK, 16);
-            label(
-                dc,
-                hint,
-                "nextshot    Drag to select   ·   Esc to cancel",
-                16,
-                WHITE,
-                CENTER,
-            );
+        } else if band.intersects(Area::xy(0, 28, w, 48)) {
+            self.capture_hint();
         }
     }
     unsafe fn edit(&mut self, p: P) {
