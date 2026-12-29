@@ -3,9 +3,9 @@ Unicode true
 RequestExecutionLevel user
 ManifestDPIAware true
 Name "nextshot"
-VIProductVersion "0.2.0.0"
-VIAddVersionKey "FileVersion" "0.2.0"
-VIAddVersionKey "ProductVersion" "0.2.0"
+VIProductVersion "0.2.1.0"
+VIAddVersionKey "FileVersion" "0.2.1"
+VIAddVersionKey "ProductVersion" "0.2.1"
 VIAddVersionKey "ProductName" "nextshot"
 VIAddVersionKey "FileDescription" "nextshot setup"
 VIAddVersionKey "LegalCopyright" "mdaffa48"
@@ -74,7 +74,7 @@ Section "nextshot (x64)" Main
   WriteUninstaller "$INSTDIR\uninstall.exe"
   CreateShortcut "$SMPROGRAMS\nextshot.lnk" "$INSTDIR\nextshot.exe"
   WriteRegStr HKCU "${UNINSTALL}" "DisplayName" "nextshot"
-  WriteRegStr HKCU "${UNINSTALL}" "DisplayVersion" "0.2.0"
+  WriteRegStr HKCU "${UNINSTALL}" "DisplayVersion" "0.2.1"
   WriteRegStr HKCU "${UNINSTALL}" "Publisher" "mdaffa48"
   WriteRegStr HKCU "${UNINSTALL}" "DisplayIcon" "$INSTDIR\nextshot.exe"
   WriteRegStr HKCU "${UNINSTALL}" "UninstallString" '"$INSTDIR\uninstall.exe"'

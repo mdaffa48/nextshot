@@ -39,6 +39,12 @@ const STOP: u32 = WM_APP + 2;
 const CANCEL: u32 = WM_APP + 3;
 const UPDATE_FAILED: u32 = WM_APP + 6;
 const COPY_SCREEN: i32 = 100;
+const AREA_FIRST: i32 = 10;
+const AREA_LAST: i32 = AREA_FIRST + KEYS.len() as i32 - 1;
+const FULL_FIRST: i32 = 20;
+const FULL_LAST: i32 = FULL_FIRST + FULL_KEYS.len() as i32 - 1;
+const AREA_PREF: *const u16 = w!("Hotkey");
+const FULL_PREF: *const u16 = w!("FullScreenHotkey");
 const APP_ICON: *const u16 = without_provenance(1);
 const CLASS: *const u16 = w!("nextshot.TrayWindow.1");
 const KEY: *const u16 = w!("Software\\nextshot");
@@ -50,6 +56,14 @@ const KEYS: [(u32, u32, &str); 5] = [
     (MOD_CONTROL | MOD_ALT, 0x53, "Ctrl + Alt + S"),
     (0, VK_F8 as u32, "F8"),
 ];
+const FULL_KEYS: [(u32, u32, &str); 2] = [
+    (MOD_CONTROL, VK_SNAPSHOT as u32, "Ctrl + Print Screen"),
+    (MOD_SHIFT, VK_SNAPSHOT as u32, "Shift + Print Screen"),
+];
+struct Shortcuts {
+    area: Option<usize>,
+    full: Option<usize>,
+}
 unsafe fn warn(hwnd: HWND, s: &str) {
     MessageBoxW(
         hwnd,
@@ -119,23 +133,42 @@ unsafe fn toggle_start(hwnd: HWND) {
         warn(hwnd, "Could not update the sign-in setting.")
     }
 }
-unsafe fn preferred() -> usize {
+unsafe fn preferred(value: *const u16, count: usize) -> usize {
     let mut n = 0u32;
     if RegGetValueW(
         HKEY_CURRENT_USER,
         KEY,
-        w!("Hotkey"),
+        value,
         RRF_RT_REG_DWORD,
         null_mut(),
         (&mut n as *mut u32).cast(),
         &mut 4,
     ) == 0
-        && (n as usize) < KEYS.len()
+        && (n as usize) < count
     {
         n as usize
     } else {
         0
     }
+}
+unsafe fn save_shortcut(owner: HWND, value: *const u16, index: usize) -> bool {
+    let n = index as u32;
+    if RegSetKeyValueW(
+        HKEY_CURRENT_USER,
+        KEY,
+        value,
+        REG_DWORD,
+        (&n as *const u32).cast(),
+        4,
+    ) != 0
+    {
+        warn(
+            owner,
+            "Could not save the shortcut. The previous shortcut is still active.",
+        );
+        return false;
+    }
+    true
 }
 thread_local! {
     static PRINT_HOOK: Cell<HHOOK> = const { Cell::new(null_mut()) };
@@ -160,8 +193,8 @@ unsafe extern "system" fn print_screen(code: i32, wp: usize, lp: isize) -> isize
     }
     CallNextHookEx(null_mut(), code, wp, lp)
 }
-unsafe fn register(hwnd: HWND, i: usize) -> bool {
-    if i == 0 {
+unsafe fn register(hwnd: HWND, id: i32, (mods, key, _): (u32, u32, &str)) -> bool {
+    if id == AREA_FIRST {
         let hook = SetWindowsHookExW(
             WH_KEYBOARD_LL,
             Some(print_screen),
@@ -171,16 +204,28 @@ unsafe fn register(hwnd: HWND, i: usize) -> bool {
         PRINT_HOOK.set(hook);
         return !hook.is_null();
     }
-    let (mods, key, _) = KEYS[i];
-    RegisterHotKey(hwnd, i as i32 + 1, mods | MOD_NOREPEAT, key) != 0
+    RegisterHotKey(hwnd, id, mods | MOD_NOREPEAT, key) != 0
 }
-unsafe fn unregister(hwnd: HWND, i: usize) {
-    if i == 0 {
+unsafe fn unregister(hwnd: HWND, id: i32) {
+    if id == AREA_FIRST {
         UnhookWindowsHookEx(PRINT_HOOK.replace(null_mut()));
         PRINT_DOWN.set(false);
     } else {
-        UnregisterHotKey(hwnd, i as i32 + 1);
+        UnregisterHotKey(hwnd, id);
     }
+}
+unsafe fn shortcut_menu(
+    menu: HMENU,
+    name: &str,
+    base: i32,
+    keys: &[(u32, u32, &str)],
+    active: Option<usize>,
+) {
+    let choices = CreatePopupMenu();
+    for (i, (_, _, label)) in keys.iter().enumerate() {
+        menu_item(choices, base as usize + i, label, active == Some(i));
+    }
+    AppendMenuW(menu, MF_POPUP, choices as usize, wide(name).as_ptr());
 }
 unsafe fn tray(hwnd: HWND, cmd: u32, active: Option<usize>) {
     let mut data = NOTIFYICONDATAW {
@@ -202,7 +247,7 @@ unsafe fn tray(hwnd: HWND, cmd: u32, active: Option<usize>) {
 unsafe fn menu(
     hwnd: HWND,
     overlay: HWND,
-    active: &mut Option<usize>,
+    shortcuts: &mut Shortcuts,
     update_available: bool,
 ) -> i32 {
     let editing = !overlay.is_null();
@@ -213,9 +258,14 @@ unsafe fn menu(
         menu_item(menu, COPY_SCREEN as usize, "Copy full screen", false);
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
     }
-    for (i, (_, _, name)) in KEYS.iter().enumerate() {
-        menu_item(menu, i + 10, name, *active == Some(i))
-    }
+    shortcut_menu(menu, "Area shortcut", AREA_FIRST, &KEYS, shortcuts.area);
+    shortcut_menu(
+        menu,
+        "Full-screen shortcut",
+        FULL_FIRST,
+        &FULL_KEYS,
+        shortcuts.full,
+    );
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
     menu_item(menu, 2, "Start at sign-in", auto_start());
     menu_item(menu, 3, "Windows Print Screen settings…", false);
@@ -238,27 +288,28 @@ unsafe fn menu(
                 SW_SHOWNORMAL,
             );
         }
-        10..=14 => {
-            let index = id as usize - 10;
-            if *active != Some(index) && !register(hwnd, index) {
-                warn(owner,"Shortcut in use. Turn off the Windows Print Screen shortcut in Accessibility → Keyboard or select another shortcut.");
+        AREA_FIRST..=AREA_LAST | FULL_FIRST..=FULL_LAST => {
+            let (base, active, keys, value) = if id <= AREA_LAST {
+                (AREA_FIRST, &mut shortcuts.area, KEYS.as_slice(), AREA_PREF)
             } else {
-                if let Some(old) = *active {
-                    if old != index {
-                        unregister(hwnd, old);
-                    }
+                (
+                    FULL_FIRST,
+                    &mut shortcuts.full,
+                    FULL_KEYS.as_slice(),
+                    FULL_PREF,
+                )
+            };
+            let index = (id - base) as usize;
+            let changed = *active != Some(index);
+            if changed && !register(hwnd, id, keys[index]) {
+                warn(owner, "Shortcut in use. Select another shortcut.");
+            } else if save_shortcut(owner, value, index) {
+                if let Some(old) = active.replace(index).filter(|_| changed) {
+                    unregister(hwnd, base + old as i32);
                 }
-                *active = Some(index);
-                let v = index as u32;
-                RegSetKeyValueW(
-                    HKEY_CURRENT_USER,
-                    KEY,
-                    w!("Hotkey"),
-                    REG_DWORD,
-                    (&v as *const u32).cast(),
-                    4,
-                );
-                tray(hwnd, NIM_MODIFY, *active);
+                tray(hwnd, NIM_MODIFY, shortcuts.area);
+            } else if changed {
+                unregister(hwnd, id);
             }
         }
         _ => (),
@@ -339,26 +390,28 @@ pub unsafe fn run() {
         warn(hwnd, "Failed to initialize nextshot.");
         return;
     }
-    let want = preferred();
-    let mut active = std::iter::once(want)
+    let want = preferred(AREA_PREF, KEYS.len());
+    let area = std::iter::once(want)
         .chain(1..KEYS.len())
-        .find(|&i| register(hwnd, i));
-    let copy_registered = RegisterHotKey(
-        hwnd,
-        COPY_SCREEN,
-        MOD_SHIFT | MOD_NOREPEAT,
-        VK_SNAPSHOT as u32,
-    ) != 0;
+        .find(|&i| register(hwnd, AREA_FIRST + i as i32, KEYS[i]));
+    let full = preferred(FULL_PREF, FULL_KEYS.len());
+    let mut shortcuts = Shortcuts {
+        area,
+        full: register(hwnd, FULL_FIRST + full as i32, FULL_KEYS[full]).then_some(full),
+    };
 
-    tray(hwnd, NIM_ADD, active);
-    if active != Some(want) {
-        let alt = active.map(|i| KEYS[i].2).unwrap_or("the tray icon");
+    tray(hwnd, NIM_ADD, area);
+    if area != Some(want) {
+        let alt = area.map(|i| KEYS[i].2).unwrap_or("the tray icon");
         warn(hwnd,&format!("{} is in use. Use {} for now. To free Print Screen, turn off its shortcut in Windows Settings → Accessibility → Keyboard and sign out, then back in.",KEYS[want].2,alt));
     }
-    if !copy_registered {
+    if shortcuts.full.is_none() {
         warn(
             hwnd,
-            "Shift + Print Screen is in use. Choose Copy full screen from the tray menu instead.",
+            &format!(
+                "{} is in use. Choose another full-screen shortcut in the tray menu.",
+                FULL_KEYS[full].2
+            ),
         );
     }
     if arg.as_deref() == Some(std::ffi::OsStr::new("--capture")) {
@@ -376,7 +429,7 @@ pub unsafe fn run() {
             STOP if msg.hwnd == overlay => action = Action::Exit,
             STOP => break,
             REFRESH if msg.hwnd == hwnd => {
-                tray(hwnd, NIM_ADD, active);
+                tray(hwnd, NIM_ADD, shortcuts.area);
                 continue;
             }
             CANCEL => action = Action::Exit,
@@ -389,7 +442,9 @@ pub unsafe fn run() {
                 continue;
             }
             WM_HOTKEY if updating => continue,
-            WM_HOTKEY if msg.wParam == COPY_SCREEN as usize => action = Action::CopyScreen,
+            WM_HOTKEY if matches!(msg.wParam as i32, FULL_FIRST..=FULL_LAST) => {
+                action = Action::CopyScreen
+            }
             WM_HOTKEY => action = Action::Capture,
             TRAY_EVENT => match msg.lParam as u32 {
                 WM_LBUTTONUP if !updating => action = Action::Capture,
@@ -403,7 +458,7 @@ pub unsafe fn run() {
                     for result in checks.try_iter() {
                         release = result;
                     }
-                    match menu(hwnd, overlay, &mut active, release.is_some()) {
+                    match menu(hwnd, overlay, &mut shortcuts, release.is_some()) {
                         1 => action = Action::Capture,
                         COPY_SCREEN => action = Action::CopyScreen,
                         4 => break,
@@ -476,7 +531,7 @@ pub unsafe fn run() {
                 warn(hwnd, "Cannot capture the desktop.");
             }
         }
-        if action == Action::Settings && menu(hwnd, overlay, &mut active, false) == 3 {
+        if action == Action::Settings && menu(hwnd, overlay, &mut shortcuts, false) == 3 {
             action = Action::Exit
         }
         if action == Action::Exit {
@@ -495,12 +550,12 @@ pub unsafe fn run() {
     if !overlay.is_null() {
         DestroyWindow(overlay);
     }
-    tray(hwnd, NIM_DELETE, active);
-    if let Some(i) = active {
-        unregister(hwnd, i);
+    tray(hwnd, NIM_DELETE, shortcuts.area);
+    if let Some(i) = shortcuts.area {
+        unregister(hwnd, AREA_FIRST + i as i32);
     }
-    if copy_registered {
-        UnregisterHotKey(hwnd, COPY_SCREEN);
+    if let Some(i) = shortcuts.full {
+        unregister(hwnd, FULL_FIRST + i as i32);
     }
     DestroyWindow(hwnd);
 }
